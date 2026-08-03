@@ -330,6 +330,7 @@ def _select_locomotion_approach_index(
     database: DatabaseBundle,
     clips: list[MotionClip],
     minimum_future_frames: int,
+    current_root_yaw: float | None = None,
 ) -> int:
     candidate_indices = database.locomotion_database_indices
     if len(candidate_indices) == 0:
@@ -400,6 +401,14 @@ def _select_locomotion_approach_index(
         clip_index = int(database.clip_indices[int(database_index)])
         frame_index = int(database.frame_indices[int(database_index)])
         clip = clips[clip_index]
+        candidate_yaw = quaternion_to_yaw(
+            clip.qpos[frame_index, :4]
+        )
+        if current_root_yaw is not None:
+            yaw_error = np.arctan2(
+                np.sin(candidate_yaw - current_root_yaw),
+                np.cos(candidate_yaw - current_root_yaw),
+            )
         available_future_frames = clip.num_frames - frame_index - 1
         if available_future_frames >= minimum_future_frames:
             return int(database_index)
@@ -955,6 +964,37 @@ def _terrain_pose_from_skill_asset_reference(
     )
 
 
+def _normalize_qpos_to_terrain_frame(
+    qpos_trajectory: np.ndarray,
+    *,
+    source_terrain_pose: dict[str, Any],
+    target_terrain_pose: TerrainAnchorConfig,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Express a trajectory in one shared terrain frame while preserving relative motion."""
+    normalized = np.asarray(qpos_trajectory, dtype=np.float64).copy()
+    source_translation = np.asarray(source_terrain_pose.get("translation", []), dtype=np.float64)
+    target_translation = np.asarray(target_terrain_pose.translation, dtype=np.float64)
+    if normalized.ndim != 2 or normalized.shape[1] < 7 or source_translation.shape != (3,):
+        raise ValueError("Invalid qpos trajectory or terrain pose")
+    source_yaw_deg = float(source_terrain_pose.get("yaw_deg", 0.0))
+    target_yaw_deg = float(target_terrain_pose.yaw_deg)
+    values = np.append(source_translation, [source_yaw_deg, target_yaw_deg])
+    if not np.all(np.isfinite(values)) or not np.all(np.isfinite(target_translation)):
+        raise ValueError("Terrain pose values must be finite")
+    yaw_delta = float(wrap_angle(np.deg2rad(target_yaw_deg - source_yaw_deg)))
+    c, s = float(np.cos(yaw_delta)), float(np.sin(yaw_delta))
+    rotation = np.asarray(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)))
+    normalized[:, 4:7] = target_translation + (normalized[:, 4:7] - source_translation) @ rotation.T
+    normalized[:, :4] = quaternion_multiply(quaternion_from_yaw(yaw_delta)[None], normalized[:, :4])
+    target_pose = {"translation": target_translation.tolist(), "yaw_deg": target_yaw_deg}
+    transform = {
+        "source_terrain_world_pose": {"translation": source_translation.tolist(), "yaw_deg": source_yaw_deg},
+        "target_terrain_world_pose": target_pose,
+        "yaw_delta_deg": float(np.rad2deg(yaw_delta)),
+    }
+    return normalized, transform
+
+
 def _generate_single_trajectory(
     *,
     database: DatabaseBundle,
@@ -1057,8 +1097,81 @@ def _generate_single_trajectory(
     steering_clip_name = steering_clip.name
     steering_source_frame = int(database.frame_indices[initial_skill_index])
 
+
+    initial_query = _build_query_from_steering_plan(
+        output_qpos=output_qpos,
+        kinematics=kinematics,
+        dt=dt,
+        command_local_velocity_xy=approach_command,
+        database=database,
+    )
+
+    final_skill_database_index = (
+        _select_skill_entry_index(
+            query_feature=initial_query,
+            skill_metadata=skill_metadata,
+            database=database,
+            clips=clips,
+        )
+    )
+
+    target_clip = clips[
+        int(
+            database.clip_indices[
+                final_skill_database_index
+            ]
+        )
+        ]
+
+    target_frame = int(
+        database.frame_indices[
+            final_skill_database_index
+        ]
+    )
     while (len(output_qpos) - 1) < pre_skill_frames:
-        remaining_frames = pre_skill_frames - (len(output_qpos) - 1)
+        remaining_frames = (pre_skill_frames - (len(output_qpos) - 1))
+        current_qpos = output_qpos[-1]
+        current_pos = np.asarray(
+            current_qpos[4:7],
+            dtype=np.float64,
+        )
+        current_yaw = quaternion_to_yaw(current_qpos[:4])
+
+        target_pos = np.asarray(
+            target_clip.qpos[
+                target_frame,
+                4:7,
+            ],
+            dtype=np.float64,
+        )
+
+        target_direction_world = (target_pos - current_pos)
+        remaining_distance = np.linalg.norm(target_direction_world[:2])
+
+        target_direction_local = (
+            world_to_local_vector(
+                target_direction_world,
+                current_yaw,
+            )[:2]
+        )
+
+        direction_norm = np.linalg.norm(target_direction_local)
+        desired_speed = (remaining_distance / max(remaining_frames * dt, 1e-6))
+        desired_speed = np.clip(
+            desired_speed,
+            0.6 * speed_mps,
+            1.35 * speed_mps,
+        )
+
+        if direction_norm > 1e-6:
+
+            target_command = (target_direction_local / direction_norm) * desired_speed
+            approach_command = (0.90 * approach_command + 0.10 * target_command)
+        else:
+            approach_command = np.asarray(
+                [desired_speed, 0.0],
+                dtype=np.float64,
+            )
         query_feature = _build_query_from_steering_plan(
             output_qpos=output_qpos,
             kinematics=kinematics,
@@ -1072,20 +1185,41 @@ def _generate_single_trajectory(
             database=database,
             clips=clips,
             minimum_future_frames=1,
+            current_root_yaw=current_yaw,
         )
-        clip = clips[int(database.clip_indices[database_index])]
-        frame_index = int(database.frame_indices[database_index])
+        clip = clips[
+            int(database.clip_indices[database_index])
+        ]
+        frame_index = int(
+            database.frame_indices[database_index]
+        )
         output_start = len(output_qpos)
+
+        if remaining_frames <= (
+            2 * search_interval_frames
+        ):
+
+            desired_frames = min(
+                4,
+                remaining_frames,
+            )
+        else:
+
+            desired_frames = min(
+                search_interval_frames,
+                remaining_frames,
+            )
         appended = _append_clip_chunk(
             output_qpos=output_qpos,
             clip=clip,
             source_start_frame=frame_index,
-            desired_new_frames=min(search_interval_frames, remaining_frames),
+            desired_new_frames=desired_frames,
             dt=dt,
             inertialization_damping=inertialization_damping,
         )
         if len(appended) == 0:
             break
+
         segments.append(
             _segment_record(
                 mode="locomotion_approach",
@@ -1190,10 +1324,23 @@ def _generate_single_trajectory(
             )
         )
 
+    normalized_qpos, terrain_frame_transform = _normalize_qpos_to_terrain_frame(
+        np.asarray(output_qpos, dtype=np.float64),
+        source_terrain_pose=terrain_world_pose,
+        target_terrain_pose=terrain_anchor_config,
+    )
+    output_qpos = [frame.copy() for frame in normalized_qpos]
+    terrain_world_pose = terrain_frame_transform["target_terrain_world_pose"]
+
     manifest = {
         "skill_name": skill_metadata["skill_name"],
         "terrain_path": skill_metadata["terrain_path"],
         "terrain_world_pose": terrain_world_pose,
+        "coordinate_frame": {
+            "type": "terrain_local",
+            "normalized": True,
+            "transform": terrain_frame_transform,
+        },
         "annotation_source": skill_metadata.get("annotation_source", "manual"),
         "needs_review": bool(skill_metadata.get("needs_review", False)),
         "start_pose": {
@@ -1407,6 +1554,22 @@ def main() -> None:
                 target_skill_name,
                 generation_start_index,
             )
+            expected_translation = np.asarray(terrain_anchor_config.translation, dtype=np.float64)
+            for existing_manifest in trajectory_manifests:
+                coordinate_frame = existing_manifest.get("coordinate_frame", {})
+                existing_pose = existing_manifest.get("terrain_world_pose", {})
+                existing_translation = np.asarray(existing_pose.get("translation", []), dtype=np.float64)
+                existing_yaw = float(existing_pose.get("yaw_deg", np.nan))
+                pose_matches = (
+                    existing_translation.shape == (3,)
+                    and np.allclose(existing_translation, expected_translation, atol=1e-6)
+                    and np.isclose(existing_yaw, terrain_anchor_config.yaw_deg, atol=1e-6)
+                )
+                if not coordinate_frame.get("normalized", False) or not pose_matches:
+                    raise ValueError(
+                        f"{target_skill_name}: --append-existing ???????????"
+                        "??????????????? terrain_world_pose"
+                    )
             print(
                 f"[info] {target_skill_name}: 已有连续轨迹 {generation_start_index} 条，"
                 f"本次生成 {generation_end_index - generation_start_index} 条。"
